@@ -16,13 +16,15 @@ from utils import icon_font, rounded, mmss, force_focus, autostart, build_index,
 from ui import ibtn, chip, Bar, Eq, Mascot, Input
 from sys_media import get_volume, Media
 from sys_hotkey import HotKey
+from shelf import ShelfPage
+from notes import NotesPage
 
 R = namedtuple("R", "title sub path glyph fn")
 
 
 class Notch(QWidget):
     W, H = 660, 470                      # fixed canvas (never resized -> no OS-level resize jitter)
-    SIZES = {"collapsed": (300, 36), "collapsed_v": (36, 300), "player": (620, 340), "timer": (620, 340), "launcher": (620, 70), "system": (620, 340), "clipboard": (620, 340), "mixer": (620, 340), "bookmarks": (620, 340)}
+    SIZES = {"collapsed": (300, 36), "collapsed_v": (36, 300), "player": (620, 340), "timer": (620, 340), "launcher": (620, 70), "system": (620, 340), "clipboard": (620, 340), "mixer": (620, 340), "bookmarks": (620, 340), "shelf": (620, 340), "notes": (620, 340)}
 
     def __init__(self):
         super().__init__()
@@ -34,7 +36,10 @@ class Notch(QWidget):
         self.move(scr.x() + (scr.width() - self.W) // 2, scr.y())
 
         self.mode, self.m, self.m_ts, self.busy = "collapsed", None, 0, False
+        self.pinned = False
+        self._drag_auto_opened = False
         self.edge = "top"
+        self.setAcceptDrops(True)
         self.apps, self.results, self.vol, self.icons = build_index(), [], get_volume(), QFileIconProvider()
         self.load_bookmarks()
         self.t_left = self.t_total = 0; self.t_run = False; self.t_label = "Timer"
@@ -43,25 +48,39 @@ class Notch(QWidget):
         self.clip_history = []
         QApplication.clipboard().dataChanged.connect(self.on_clipboard)
 
+        self.shelf_page = ShelfPage(self.icons, on_busy=self.set_busy, on_pin_toggle=self.toggle_pin)
+        self.notes_page = NotesPage(
+            on_busy=self.set_busy,
+            on_pin_toggle=self.toggle_pin,
+            on_focus_task=lambda title: self.start_timer(1500, title[:28] or "Focus"),
+        )
+        self.shelf_page.count_changed.connect(self.update_shelf_badge)
+
         self.content = QWidget(self); self.content.setGeometry(0, 0, self.W, self.H)
         self.pages = {"collapsed": self.page_collapsed(), "collapsed_v": self.page_collapsed_v(), "player": self.shell(self.page_player()),
                       "timer": self.shell(self.page_timer()), "launcher": self.page_launcher(),
                       "system": self.shell(self.page_system()), "clipboard": self.shell(self.page_clipboard()),
-                      "mixer": self.shell(self.page_mixer()), "bookmarks": self.shell(self.page_bookmarks())}
+                      "mixer": self.shell(self.page_mixer()), "bookmarks": self.shell(self.page_bookmarks()),
+                      "shelf": self.shell(self.shelf_page), "notes": self.shell(self.notes_page)}
         for name, p in self.pages.items():
             p.setParent(self.content); w, h = self.SIZES[name]
             p.setFixedSize(w, h); p.move((self.W - w) // 2, 0); p.hide()
         self.pages["collapsed"].show()
+        self.update_shelf_badge(len(self.shelf_page.items))
 
         self.sanim = QVariantAnimation(self); self.sanim.valueChanged.connect(self.step)
         self.sanim.finished.connect(self.settle)
         self.leave_t = QTimer(self, singleShot=True, interval=3000); self.leave_t.timeout.connect(self.auto_collapse)
+        self._drag_leave_t = QTimer(self, singleShot=True, interval=450); self._drag_leave_t.timeout.connect(self._on_drag_leave_timeout)
         for fn, ms in ((self.tick_ui, 250), (self.tick_timer, 1000), (self.sync_volume, 1000)):
             t = QTimer(self); t.timeout.connect(fn); t.start(ms)
+        QApplication.instance().aboutToQuit.connect(self.notes_page.flush_save)
+        QApplication.instance().aboutToQuit.connect(self.media.stop)
         self.hot = HotKey()
         self.hot.fired_launcher.connect(self.hotkey_launcher)
         self.hot.fired_notch.connect(self.hotkey_notch)
         self.hot.start()
+        QApplication.instance().aboutToQuit.connect(self.hot.stop)
         self.settle()
 
     # ----- animation engine -----
@@ -105,10 +124,15 @@ class Notch(QWidget):
     def go(self, mode, h=None):
         if mode == "mixer" and self.mode != "mixer": self.refresh_mixer()
         if mode == "bookmarks" and self.mode != "bookmarks": self.refresh_bookmarks_ui()
+        prev_key = getattr(self, 'active_key', 'collapsed')
+        if prev_key == "notes" and mode != "notes": self.notes_page.flush_save()
+        if mode == "collapsed" and self.pinned:
+            self.pinned = False
+            self.shelf_page.set_pinned_visual(False)
+            self.notes_page.set_pinned_visual(False)
         is_vert = (mode == "collapsed" and self.edge in ("left", "right"))
         m_key = mode + "_v" if is_vert else mode
         w, hh = self.SIZES[m_key]; hh = h or hh
-        prev_key = getattr(self, 'active_key', 'collapsed')
         prev, page, changed = self.pages[prev_key], self.pages[m_key], m_key != prev_key
         self.mode = mode; self.active_key = m_key
         
@@ -126,6 +150,12 @@ class Notch(QWidget):
         self.animate(w, hh, grow and changed)
         if mode == "launcher":
             self.raise_(); force_focus(int(self.winId())); self.input.setFocus()
+        elif mode == "notes":
+            self.raise_(); force_focus(int(self.winId()))
+            if self.notes_page.is_tasks_tab():
+                self.notes_page.task_input.setFocus()
+            elif not self.notes_page.preview_mode:
+                self.notes_page.editor.setFocus()
 
     def paintEvent(self, e):
         p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); p.setPen(Qt.PenStyle.NoPen)
@@ -145,14 +175,22 @@ class Notch(QWidget):
     def shell(self, inner):
         w = QWidget(); h = QHBoxLayout(w); h.setContentsMargins(18, 16, 18, 20); h.setSpacing(14)
         h.addWidget(self.rail([ibtn(G["grid"], cb=lambda: self.open_launcher(True)),
-                               ibtn(G["timer"], cb=lambda: self.go("player" if self.mode == "timer" else "timer"))]))
+                               ibtn(G["timer"], cb=lambda: self.go("player" if self.mode == "timer" else "timer")),
+                               ibtn(G["shelf"], cb=lambda: self.go("player" if self.mode == "shelf" else "shelf"))]))
         h.addWidget(inner, 1)
-        h.addWidget(self.rail([ibtn(G["cog"], cb=self.settings_menu), ibtn(G["mixer"], cb=lambda: self.go("mixer" if self.mode != "mixer" else "player"))]))
+        h.addWidget(self.rail([ibtn(G["cog"], cb=self.settings_menu),
+                               ibtn(G["mixer"], cb=lambda: self.go("mixer" if self.mode != "mixer" else "player")),
+                               ibtn(G["note"], cb=lambda: self.go("player" if self.mode == "notes" else "notes"))]))
         return w
 
     def page_collapsed(self):
-        w = QWidget(); h = QHBoxLayout(w); h.setContentsMargins(14, 0, 14, 0)
-        h.addWidget(Mascot()); h.addStretch()
+        w = QWidget(); h = QHBoxLayout(w); h.setContentsMargins(14, 0, 14, 0); h.setSpacing(8)
+        h.addWidget(Mascot())
+        self.shelf_badge = QLabel("")
+        self.shelf_badge.setStyleSheet(f"background:{DARK};color:{GRAY};border-radius:9px;padding:2px 7px;font-size:11px;font-weight:600")
+        self.shelf_badge.hide()
+        h.addWidget(self.shelf_badge)
+        h.addStretch()
         self.mini = QLabel(""); self.mini.setStyleSheet("color:#fff;font-weight:600;font-size:13px")
         self.eq = Eq(); h.addWidget(self.mini); h.addWidget(self.eq); return w
 
@@ -274,12 +312,19 @@ class Notch(QWidget):
             b.setStyleSheet(f"QPushButton{{background:#2c2c2e;border-radius:15px;padding:0 15px;font-weight:600}}QPushButton:hover{{background:#3a3a3c}}")
             b.clicked.connect(cb); return b
             
-        togs = QHBoxLayout(); togs.setSpacing(10)
+        togs = QHBoxLayout(); togs.setSpacing(8)
         togs.addWidget(chip("Mute All", self.toggle_mute))
         togs.addWidget(chip("WiFi", lambda _: os.startfile("ms-settings:network-wifi")))
         togs.addWidget(chip("Bluetooth", lambda _: os.startfile("ms-settings:bluetooth")))
         togs.addWidget(chip("Bookmarks", lambda _: self.go("bookmarks")))
         togs.addStretch(); v.addLayout(togs)
+
+        togs2 = QHBoxLayout(); togs2.setSpacing(8)
+        togs2.addWidget(chip("File Shelf", lambda _: self.go("shelf")))
+        togs2.addWidget(chip("Scratchpad", lambda _: self.go("notes")))
+        togs2.addWidget(chip("Clipboard", lambda _: self.go("clipboard")))
+        togs2.addWidget(chip("System", lambda _: self.go("system")))
+        togs2.addStretch(); v.addLayout(togs2)
         
         self.mix_scroll = QScrollArea()
         self.mix_scroll.setWidgetResizable(True)
@@ -410,6 +455,48 @@ class Notch(QWidget):
             self.collapse()
 
     # ----- window behaviour -----
+    def set_busy(self, v): self.busy = bool(v)
+    def toggle_pin(self):
+        self.pinned = not self.pinned
+        self.shelf_page.set_pinned_visual(self.pinned)
+        self.notes_page.set_pinned_visual(self.pinned)
+    def update_shelf_badge(self, count):
+        if not hasattr(self, "shelf_badge"): return
+        if count > 0:
+            self.shelf_badge.setText(f"{count} shelf")
+            self.shelf_badge.show()
+        else:
+            self.shelf_badge.hide()
+
+    def dragEnterEvent(self, e):
+        if self.shelf_page.can_accept(e.mimeData()):
+            self._drag_leave_t.stop()
+            e.acceptProposedAction()
+            self.shelf_page.set_drag_highlight(True)
+            if self.mode != "shelf":
+                self._drag_auto_opened = (self.mode == "collapsed")
+                self.go("shelf")
+    def dragMoveEvent(self, e):
+        if self.shelf_page.can_accept(e.mimeData()):
+            self._drag_leave_t.stop()
+            e.acceptProposedAction()
+    def dragLeaveEvent(self, e):
+        self.shelf_page.set_drag_highlight(False)
+        if self._drag_auto_opened:
+            self._drag_leave_t.start()
+    def _on_drag_leave_timeout(self):
+        if self._drag_auto_opened and self.mode == "shelf" and not self.pinned and not self.underMouse():
+            self._drag_auto_opened = False
+            self.collapse()
+    def dropEvent(self, e):
+        self._drag_leave_t.stop()
+        self.shelf_page.set_drag_highlight(False)
+        self._drag_auto_opened = False
+        if self.shelf_page.ingest_mime(e.mimeData()):
+            e.acceptProposedAction()
+            if self.mode != "shelf":
+                self.go("shelf")
+
     def collapse(self): self.go("collapsed")
     def auto_collapse(self):
         if self.mode in ("player", "timer") and not self.busy and not self.underMouse(): self.collapse()
@@ -453,7 +540,7 @@ class Notch(QWidget):
     def keyPressEvent(self, e):
         if e.key() == Qt.Key.Key_Escape: self.collapse()
     def event(self, e):
-        if e.type() == QEvent.Type.WindowDeactivate and self.mode != "collapsed" and not self.busy:
+        if e.type() == QEvent.Type.WindowDeactivate and self.mode != "collapsed" and not self.busy and not self.pinned:
             QTimer.singleShot(0, self.collapse)
         return super().event(e)
 
@@ -462,7 +549,7 @@ class Notch(QWidget):
         else: self.open_launcher()
 
     def hotkey_notch(self):
-        if self.mode in ("player", "timer", "system", "clipboard", "mixer"): self.collapse()
+        if self.mode in ("player", "timer", "system", "clipboard", "mixer", "bookmarks", "shelf", "notes"): self.collapse()
         else: self.go("timer" if self.t_run else "player")
 
     # ----- launcher -----
@@ -473,15 +560,23 @@ class Notch(QWidget):
         QApplication.clipboard().setText(text)
         self.collapse()
 
+    def _quick_note(self, text):
+        self.notes_page.append_quick_note(text)
+        self.go("notes")
+
+    def _quick_task(self, text):
+        self.notes_page.append_quick_task(text)
+        self.go("notes")
+
     def results_for(self, q):
         ql = q.strip().lower(); out = []
         if not ql:
-            return [R("System Monitor", "System", None, G["grid"], lambda: self.go("system")),
+            return [R("File Shelf", "Utilities", None, G["shelf"], lambda: self.go("shelf")),
+                    R("Scratchpad", "Utilities", None, G["note"], lambda: self.go("notes")),
+                    R("System Monitor", "System", None, G["grid"], lambda: self.go("system")),
                     R("Control Center", "Utilities", None, G["mixer"], lambda: self.go("mixer")),
                     R("Clipboard History", "Utilities", None, G["grid"], lambda: self.go("clipboard")),
-                    R("Start 25 min focus", "Timer", None, G["timer"], lambda: self.start_timer(1500, "Focus")),
-                    R("Lock PC", "System", None, G["lock"], lambda: subprocess.Popen(["rundll32.exe", "user32.dll,LockWorkStation"])),
-                    R("Sound settings", "System Settings", None, G["cog"], lambda: os.startfile("ms-settings:sound"))]
+                    R("Start 25 min focus", "Timer", None, G["timer"], lambda: self.start_timer(1500, "Focus"))]
                     
         try:
             if re.match(r'^[\d\.\+\-\*\/\(\)\s\%\^]+$', ql) and any(op in ql for op in "+-*/%^"):
@@ -521,6 +616,18 @@ class Notch(QWidget):
             n = int(m.group(2) or (25 if m.group(1) == "focus" else 10))
             out.append(R(f"Start {n} min {m.group(1)}", "Timer", None, G["timer"],
                          lambda n=n, l=m.group(1).title(): self.start_timer(n * 60, l)))
+        m = re.match(r"^(?:todo|task)\s+(.+)$", q.strip(), re.IGNORECASE)
+        if m:
+            ttxt = m.group(1).strip()
+            out.append(R(f"Add task: {ttxt}", "Tasks", None, G["check"], lambda t=ttxt: self._quick_task(t)))
+        m = re.match(r"^note\s+(.+)$", q.strip(), re.IGNORECASE)
+        if m:
+            ntxt = m.group(1).strip()
+            out.append(R(f"Add note: {ntxt}", "Scratchpad", None, G["note"], lambda t=ntxt: self._quick_note(t)))
+        if any(k in ql for k in ("note", "scratch", "memo", "todo", "task")):
+            out.append(R("Scratchpad & Tasks", "Utilities", None, G["note"], lambda: self.go("notes")))
+        if any(k in ql for k in ("shelf", "drop", "park")):
+            out.append(R("File Shelf", "Utilities", None, G["shelf"], lambda: self.go("shelf")))
         if "bookmark" in ql:
             out.append(R("Bookmarks Manager", "Utilities", None, G["grid"], lambda: self.go("bookmarks")))
         if ql in ("mute", "unmute", "volume", "mixer", "control"):
@@ -551,7 +658,7 @@ class Notch(QWidget):
                             out.append(R(f.name, f"File - {d.name}", str(f), None, lambda f=str(f): os.startfile(f)))
             except Exception: pass
 
-        if not out or not any(r.sub in ("App", "Calculator", "Unit Conversion", "Bookmark", "System Settings") or r.sub.startswith("File") for r in out):
+        if not out or not any(r.sub in ("App", "Calculator", "Unit Conversion", "Bookmark", "System Settings", "Scratchpad", "Tasks") or r.sub.startswith("File") for r in out):
             if re.match(r"^[\w-]+(\.[\w-]+)+(/\S*)?$", ql):
                 out.append(R(f"Open {q.strip()}", "Website", None, G["web"], lambda: webbrowser.open("https://" + q.strip())))
             out.append(R(f"Search Google for '{q.strip()}'", "Web Search", None, G["search"],
