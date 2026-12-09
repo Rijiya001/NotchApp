@@ -5,8 +5,8 @@ from pathlib import Path
 from urllib.parse import quote
 
 from PyQt6.QtCore import (Qt, QTimer, QThread, QObject, pyqtSignal, QPropertyAnimation, QVariantAnimation,
-                          QEasingCurve, QRect, QRectF, QSize, QFileInfo, QEvent)
-from PyQt6.QtGui import QPainter, QColor, QPainterPath, QPixmap, QFont, QFontMetrics, QRegion, QCursor, QKeySequence, QShortcut
+                          QEasingCurve, QRect, QRectF, QPoint, QSize, QFileInfo, QEvent)
+from PyQt6.QtGui import QPainter, QColor, QPen, QPainterPath, QPixmap, QFont, QFontMetrics, QRegion, QCursor, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
                              QLineEdit, QListWidget, QListWidgetItem, QMenu, QFileIconProvider,
                              QSizePolicy, QGraphicsOpacityEffect, QScrollArea, QFrame)
@@ -34,7 +34,7 @@ NAV_ITEMS = [
 
 class Notch(QWidget):
     W, H = 660, 470                      # fixed canvas (never resized -> no OS-level resize jitter)
-    SIZES = {"collapsed": (300, 36), "collapsed_v": (36, 300), "player": (640, 385), "timer": (640, 385), "launcher": (620, 70), "system": (640, 385), "clipboard": (640, 385), "mixer": (640, 385), "bookmarks": (640, 385), "shelf": (640, 385), "notes": (640, 385)}
+    SIZES = {"collapsed": (300, 36), "collapsed_v": (36, 300), "orb": (52, 52), "player": (640, 385), "timer": (640, 385), "launcher": (620, 70), "system": (640, 385), "clipboard": (640, 385), "mixer": (640, 385), "bookmarks": (640, 385), "shelf": (640, 385), "notes": (640, 385)}
 
     def __init__(self):
         super().__init__()
@@ -47,6 +47,7 @@ class Notch(QWidget):
 
         self.mode, self.m, self.m_ts, self.busy = "collapsed", None, 0, False
         self.pinned = False
+        self.dragging = False
         self._drag_auto_opened = False
         self.edge = "top"
         self.setAcceptDrops(True)
@@ -67,7 +68,7 @@ class Notch(QWidget):
         self.shelf_page.count_changed.connect(self.update_shelf_badge)
 
         self.content = QWidget(self); self.content.setGeometry(0, 0, self.W, self.H)
-        self.pages = {"collapsed": self.page_collapsed(), "collapsed_v": self.page_collapsed_v(), "player": self.shell(self.page_player(), "player"),
+        self.pages = {"collapsed": self.page_collapsed(), "collapsed_v": self.page_collapsed_v(), "orb": self.page_collapsed_orb(), "player": self.shell(self.page_player(), "player"),
                       "timer": self.shell(self.page_timer(), "timer"), "launcher": self.page_launcher(),
                       "system": self.shell(self.page_system(), "system"), "clipboard": self.shell(self.page_clipboard(), "clipboard"),
                       "mixer": self.shell(self.page_mixer(), "mixer"), "bookmarks": self.shell(self.page_bookmarks(), "mixer"),
@@ -104,6 +105,8 @@ class Notch(QWidget):
     # ----- animation engine -----
     def shape_rect(self):
         w, h = int(round(self.sw)), int(round(self.sh))
+        if self.dragging or self.mode == "orb":
+            return QRect((self.W - w) // 2, (self.H - h) // 2, w, h)
         if self.edge == "top": return QRect((self.W - w) // 2, 0, w, h)
         if self.edge == "bottom": return QRect((self.W - w) // 2, self.H - h, w, h)
         if self.edge == "left": return QRect(0, (self.H - h) // 2, w, h)
@@ -154,7 +157,9 @@ class Notch(QWidget):
         prev, page, changed = self.pages[prev_key], self.pages[m_key], m_key != prev_key
         self.mode = mode; self.active_key = m_key
         
-        if self.edge == "top": tx, ty = (self.W - w) // 2, 0
+        if self.dragging or mode == "orb":
+            tx, ty = (self.W - w) // 2, (self.H - hh) // 2
+        elif self.edge == "top": tx, ty = (self.W - w) // 2, 0
         elif self.edge == "bottom": tx, ty = (self.W - w) // 2, self.H - hh
         elif self.edge == "left": tx, ty = 0, (self.H - hh) // 2
         else: tx, ty = self.W - w, (self.H - hh) // 2
@@ -176,9 +181,16 @@ class Notch(QWidget):
                 self.notes_page.editor.setFocus()
 
     def paintEvent(self, e):
-        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#000")); r = min(30.0, min(self.sw, self.sh) / 2)
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
         sr = self.shape_rect()
+        if self.dragging or self.mode == "orb":
+            r = min(self.sw, self.sh) / 2.0
+            p.setBrush(QColor("#000"))
+            p.setPen(QPen(QColor("#3a3a3c"), 1.2))
+            p.drawRoundedRect(QRectF(sr).adjusted(0.6, 0.6, -0.6, -0.6), r, r)
+            return
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#000")); r = min(30.0, min(self.sw, self.sh) / 2)
         p.drawRoundedRect(QRectF(sr), r, r)
         if self.edge == "top": p.drawRect(sr.x(), sr.y(), sr.width(), int(r))
         elif self.edge == "bottom": p.drawRect(sr.x(), sr.bottom() - int(r) + 1, sr.width(), int(r))
@@ -250,7 +262,8 @@ class Notch(QWidget):
         return w
 
     def page_collapsed(self):
-        w = QWidget(); h = QHBoxLayout(w); h.setContentsMargins(14, 0, 14, 0); h.setSpacing(8)
+        w = QWidget(); w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        h = QHBoxLayout(w); h.setContentsMargins(14, 0, 14, 0); h.setSpacing(8)
         h.addWidget(Mascot())
         self.shelf_badge = QLabel("")
         self.shelf_badge.setStyleSheet(f"background:{DARK};color:{GRAY};border-radius:9px;padding:2px 7px;font-size:11px;font-weight:600")
@@ -261,11 +274,18 @@ class Notch(QWidget):
         self.eq = Eq(); h.addWidget(self.mini); h.addWidget(self.eq); return w
 
     def page_collapsed_v(self):
-        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 14, 0, 14)
+        w = QWidget(); w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        v = QVBoxLayout(w); v.setContentsMargins(0, 14, 0, 14)
         v.addWidget(Mascot(), 0, Qt.AlignmentFlag.AlignHCenter); v.addStretch()
         self.mini_v = QLabel(""); self.mini_v.setStyleSheet("color:#fff;font-weight:600;font-size:13px")
         self.mini_v.setAlignment(Qt.AlignmentFlag.AlignCenter)
         v.addWidget(self.mini_v, 0, Qt.AlignmentFlag.AlignHCenter); return w
+
+    def page_collapsed_orb(self):
+        w = QWidget(); w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        v = QVBoxLayout(w); v.setContentsMargins(0, 0, 0, 0)
+        v.addWidget(Mascot(28), 0, Qt.AlignmentFlag.AlignCenter)
+        return w
 
     def page_player(self):
         w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 0, 0, 0)
@@ -521,7 +541,14 @@ class Notch(QWidget):
             self.collapse()
 
     # ----- window behaviour -----
-    def set_busy(self, v): self.busy = bool(v)
+    def set_busy(self, v):
+        self.busy = bool(v)
+        if not self.busy and self.mode != "collapsed" and not self.pinned:
+            QTimer.singleShot(50, self._collapse_if_inactive)
+
+    def _collapse_if_inactive(self):
+        if self.mode != "collapsed" and not self.busy and not self.pinned and QApplication.activeWindow() is None:
+            self.collapse()
     def toggle_pin(self):
         self.pinned = not self.pinned
         self.shelf_page.set_pinned_visual(self.pinned)
@@ -570,43 +597,73 @@ class Notch(QWidget):
     def leaveEvent(self, e):
         if self.mode in ("player", "timer"): self.leave_t.start()
     def mousePressEvent(self, e):
-        if self.mode == "collapsed":
+        if self.mode == "collapsed" and e.button() == Qt.MouseButton.LeftButton:
             self.drag_start = e.globalPosition().toPoint()
             self.drag_pos0 = self.pos()
             self.dragged = False
     def mouseMoveEvent(self, e):
-        if self.mode == "collapsed" and hasattr(self, 'drag_start') and self.drag_start is not None:
-            diff = e.globalPosition().toPoint() - self.drag_start
-            if diff.manhattanLength() > 5:
+        if self.mode in ("collapsed", "orb") and hasattr(self, 'drag_start') and self.drag_start is not None:
+            if self.dragged and not (e.buttons() & Qt.MouseButton.LeftButton):
+                self._finish_drag()
+                return
+            gpos = e.globalPosition().toPoint()
+            diff = gpos - self.drag_start
+            if not self.dragged and diff.manhattanLength() > 5:
                 self.dragged = True
-                self.move(self.drag_pos0 + diff)
+                self.dragging = True
+                self.grabMouse()
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                self.go("orb")
+            if self.dragged:
+                self.move(gpos.x() - self.W // 2, gpos.y() - self.H // 2)
+    def _finish_drag(self):
+        if self.mouseGrabber() is self:
+            self.releaseMouse()
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.dragging = False
+        cx, cy = self.x() + self.W // 2, self.y() + self.H // 2
+        scr_obj = QApplication.screenAt(QPoint(cx, cy)) or QApplication.primaryScreen()
+        scr = scr_obj.geometry()
+        d_top, d_bottom = cy - scr.top(), scr.bottom() - cy
+        d_left, d_right = cx - scr.left(), scr.right() - cx
+        min_d = min(d_top, d_bottom, d_left, d_right)
+
+        if min_d == d_top:
+            self.edge = "top"
+            nx = max(scr.left(), min(cx - self.W // 2, scr.right() - self.W + 1))
+            ny = scr.top()
+        elif min_d == d_bottom:
+            self.edge = "bottom"
+            nx = max(scr.left(), min(cx - self.W // 2, scr.right() - self.W + 1))
+            ny = scr.bottom() - self.H + 1
+        elif min_d == d_left:
+            self.edge = "left"
+            nx = scr.left()
+            ny = max(scr.top(), min(cy - self.H // 2, scr.bottom() - self.H + 1))
+        else:
+            self.edge = "right"
+            nx = scr.right() - self.W + 1
+            ny = max(scr.top(), min(cy - self.H // 2, scr.bottom() - self.H + 1))
+        self.move(nx, ny)
+        self.go("collapsed")
+        self.drag_start = None
+        self.dragged = False
     def mouseReleaseEvent(self, e):
-        if self.mode == "collapsed":
+        if self.mode in ("collapsed", "orb"):
+            if self.mouseGrabber() is self:
+                self.releaseMouse()
+            self.setCursor(Qt.CursorShape.ArrowCursor)
             if not getattr(self, 'dragged', False):
+                self.drag_start = None
+                self.dragged = False
                 self.go("timer" if self.t_run else "player")
             else:
-                scr = QApplication.primaryScreen().geometry()
-                cx, cy = self.x() + self.W // 2, self.y() + self.H // 2
-                d_top, d_bottom = cy - scr.top(), scr.bottom() - cy
-                d_left, d_right = cx - scr.left(), scr.right() - cx
-                min_d = min(d_top, d_bottom, d_left, d_right)
-                
-                if min_d == d_top:
-                    self.edge, nx, ny = "top", max(scr.left(), min(self.x(), scr.right() - self.W)), scr.top()
-                elif min_d == d_bottom:
-                    self.edge, nx, ny = "bottom", max(scr.left(), min(self.x(), scr.right() - self.W)), scr.bottom() - self.H + 1
-                elif min_d == d_left:
-                    self.edge, nx, ny = "left", scr.left(), max(scr.top(), min(self.y(), scr.bottom() - self.H))
-                else:
-                    self.edge, nx, ny = "right", scr.right() - self.W + 1, max(scr.top(), min(self.y(), scr.bottom() - self.H))
-                self.move(nx, ny)
-                self.go("collapsed")
-            self.drag_start = None
+                self._finish_drag()
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key.Key_Escape: self.collapse()
     def event(self, e):
-        if e.type() == QEvent.Type.WindowDeactivate and self.mode != "collapsed" and not self.busy and not self.pinned:
+        if e.type() == QEvent.Type.WindowDeactivate and self.mode not in ("collapsed", "orb") and not self.busy and not self.pinned:
             QTimer.singleShot(0, self.collapse)
         return super().event(e)
 
@@ -919,7 +976,7 @@ class Notch(QWidget):
             ("Media / Toggle Notch\tCtrl+Alt+N", lambda: self.go("player")),
             ("Focus Timer\tCtrl+Alt+F", lambda: self.go("timer")),
             ("File Shelf\tCtrl+Alt+S", lambda: self.go("shelf")),
-            ("Tasks & Scratchpad\tCtrl+Alt+T", lambda: self.go("notes")),
+            ("Tasks && Scratchpad\tCtrl+Alt+T", lambda: self.go("notes")),
             ("Control Center / Mixer\tCtrl+Alt+M", lambda: self.go("mixer")),
             ("Clipboard History\tCtrl+Alt+V", lambda: self.go("clipboard")),
             ("System Monitor\tCtrl+Alt+P", lambda: self.go("system")),
@@ -932,8 +989,17 @@ class Notch(QWidget):
         m.addSeparator()
         a = m.addAction("Start with Windows"); a.setCheckable(True); a.setChecked(autostart())
         a.toggled.connect(lambda on: autostart(on)); m.addSeparator()
-        m.addAction("Quit Notch").triggered.connect(QApplication.quit)
-        m.exec(QCursor.pos()); self.busy = False
+        quit_act = m.addAction("Quit Notch")
+        quit_act.triggered.connect(QApplication.quit)
+        act = m.exec(QCursor.pos())
+        self.busy = False
+        if act is not None and act is not quit_act:
+            self.raise_()
+            force_focus(int(self.winId()))
+        elif act is None and not self.pinned and self.mode != "collapsed" and not self.isActiveWindow() and not self.underMouse():
+            self.collapse()
+        elif not self.pinned and self.mode != "collapsed":
+            QTimer.singleShot(50, self._collapse_if_inactive)
 
 
 if __name__ == "__main__":
