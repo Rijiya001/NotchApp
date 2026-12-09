@@ -6,10 +6,10 @@ from urllib.parse import quote
 
 from PyQt6.QtCore import (Qt, QTimer, QThread, QObject, pyqtSignal, QPropertyAnimation, QVariantAnimation,
                           QEasingCurve, QRect, QRectF, QSize, QFileInfo, QEvent)
-from PyQt6.QtGui import QPainter, QColor, QPainterPath, QPixmap, QFont, QFontMetrics, QRegion, QCursor
+from PyQt6.QtGui import QPainter, QColor, QPainterPath, QPixmap, QFont, QFontMetrics, QRegion, QCursor, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
                              QLineEdit, QListWidget, QListWidgetItem, QMenu, QFileIconProvider,
-                             QSizePolicy, QGraphicsOpacityEffect, QScrollArea)
+                             QSizePolicy, QGraphicsOpacityEffect, QScrollArea, QFrame)
 
 from constants import BLUE, GRAY, DARK, G
 from utils import icon_font, rounded, mmss, force_focus, autostart, build_index, SETTINGS
@@ -21,10 +21,20 @@ from notes import NotesPage
 
 R = namedtuple("R", "title sub path glyph fn")
 
+NAV_ITEMS = [
+    ("player",    "Media",  G["music"], "Now Playing (Ctrl+Alt+N · Ctrl+1)"),
+    ("timer",     "Timer",  G["timer"], "Focus Timer (Ctrl+Alt+F · Ctrl+2)"),
+    ("shelf",     "Shelf",  G["shelf"], "File Shelf (Ctrl+Alt+S · Ctrl+3)"),
+    ("notes",     "Tasks",  G["tasks"], "Tasks & Scratchpad (Ctrl+Alt+T · Ctrl+4)"),
+    ("mixer",     "Mixer",  G["mixer"], "Control Center (Ctrl+Alt+M · Ctrl+5)"),
+    ("clipboard", "Clips",  G["clip"],  "Clipboard History (Ctrl+Alt+V · Ctrl+6)"),
+    ("system",    "System", G["sys"],   "System Monitor (Ctrl+Alt+P · Ctrl+7)"),
+]
+
 
 class Notch(QWidget):
     W, H = 660, 470                      # fixed canvas (never resized -> no OS-level resize jitter)
-    SIZES = {"collapsed": (300, 36), "collapsed_v": (36, 300), "player": (620, 340), "timer": (620, 340), "launcher": (620, 70), "system": (620, 340), "clipboard": (620, 340), "mixer": (620, 340), "bookmarks": (620, 340), "shelf": (620, 340), "notes": (620, 340)}
+    SIZES = {"collapsed": (300, 36), "collapsed_v": (36, 300), "player": (640, 385), "timer": (640, 385), "launcher": (620, 70), "system": (640, 385), "clipboard": (640, 385), "mixer": (640, 385), "bookmarks": (640, 385), "shelf": (640, 385), "notes": (640, 385)}
 
     def __init__(self):
         super().__init__()
@@ -57,11 +67,11 @@ class Notch(QWidget):
         self.shelf_page.count_changed.connect(self.update_shelf_badge)
 
         self.content = QWidget(self); self.content.setGeometry(0, 0, self.W, self.H)
-        self.pages = {"collapsed": self.page_collapsed(), "collapsed_v": self.page_collapsed_v(), "player": self.shell(self.page_player()),
-                      "timer": self.shell(self.page_timer()), "launcher": self.page_launcher(),
-                      "system": self.shell(self.page_system()), "clipboard": self.shell(self.page_clipboard()),
-                      "mixer": self.shell(self.page_mixer()), "bookmarks": self.shell(self.page_bookmarks()),
-                      "shelf": self.shell(self.shelf_page), "notes": self.shell(self.notes_page)}
+        self.pages = {"collapsed": self.page_collapsed(), "collapsed_v": self.page_collapsed_v(), "player": self.shell(self.page_player(), "player"),
+                      "timer": self.shell(self.page_timer(), "timer"), "launcher": self.page_launcher(),
+                      "system": self.shell(self.page_system(), "system"), "clipboard": self.shell(self.page_clipboard(), "clipboard"),
+                      "mixer": self.shell(self.page_mixer(), "mixer"), "bookmarks": self.shell(self.page_bookmarks(), "mixer"),
+                      "shelf": self.shell(self.shelf_page, "shelf"), "notes": self.shell(self.notes_page, "notes")}
         for name, p in self.pages.items():
             p.setParent(self.content); w, h = self.SIZES[name]
             p.setFixedSize(w, h); p.move((self.W - w) // 2, 0); p.hide()
@@ -79,8 +89,16 @@ class Notch(QWidget):
         self.hot = HotKey()
         self.hot.fired_launcher.connect(self.hotkey_launcher)
         self.hot.fired_notch.connect(self.hotkey_notch)
+        self.hot.fired_mode.connect(self.hotkey_mode)
         self.hot.start()
         QApplication.instance().aboutToQuit.connect(self.hot.stop)
+        for idx, (m_key, _, _, _) in enumerate(NAV_ITEMS, start=1):
+            sc = QShortcut(QKeySequence(f"Ctrl+{idx}"), self)
+            sc.setContext(Qt.ShortcutContext.WindowShortcut)
+            sc.activated.connect(lambda m=m_key: self.mode != "collapsed" and self.go(m))
+        sc_k = QShortcut(QKeySequence("Ctrl+K"), self)
+        sc_k.setContext(Qt.ShortcutContext.WindowShortcut)
+        sc_k.activated.connect(lambda: self.mode != "collapsed" and self.open_launcher(True))
         self.settle()
 
     # ----- animation engine -----
@@ -168,19 +186,67 @@ class Notch(QWidget):
         elif self.edge == "right": p.drawRect(sr.right() - int(r) + 1, sr.y(), int(r), sr.height())
 
     # ----- pages -----
-    def rail(self, btns):
-        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(14)
-        [v.addWidget(b) for b in btns]; v.addStretch(); w.setFixedWidth(56); return w
+    def _nav_pill(self, glyph, label, active, tip, cb):
+        b = QPushButton()
+        b.setFixedHeight(30)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.setToolTip(tip)
+        bg = BLUE if active else DARK
+        hov = "#2997ff" if active else "#2c2c2e"
+        b.setStyleSheet(
+            f"QPushButton{{background:{bg};border:none;border-radius:15px}}"
+            f"QPushButton:hover{{background:{hov}}}"
+        )
+        hl = QHBoxLayout(b)
+        hl.setContentsMargins(9, 0, 10, 0)
+        hl.setSpacing(5)
+        ic = QLabel(glyph)
+        ic.setFont(icon_font(12))
+        ic.setStyleSheet("color:#fff;background:transparent")
+        ic.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        tx = QLabel(label)
+        tx.setStyleSheet("color:#fff;background:transparent;font-size:12px;font-weight:600")
+        tx.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        hl.addWidget(ic)
+        hl.addWidget(tx)
+        b.setFixedWidth(ic.sizeHint().width() + tx.sizeHint().width() + 25)
+        b.clicked.connect(cb)
+        return b
 
-    def shell(self, inner):
-        w = QWidget(); h = QHBoxLayout(w); h.setContentsMargins(18, 16, 18, 20); h.setSpacing(14)
-        h.addWidget(self.rail([ibtn(G["grid"], cb=lambda: self.open_launcher(True)),
-                               ibtn(G["timer"], cb=lambda: self.go("player" if self.mode == "timer" else "timer")),
-                               ibtn(G["shelf"], cb=lambda: self.go("player" if self.mode == "shelf" else "shelf"))]))
-        h.addWidget(inner, 1)
-        h.addWidget(self.rail([ibtn(G["cog"], cb=self.settings_menu),
-                               ibtn(G["mixer"], cb=lambda: self.go("mixer" if self.mode != "mixer" else "player")),
-                               ibtn(G["note"], cb=lambda: self.go("player" if self.mode == "notes" else "notes"))]))
+    def shell(self, inner, active_mode=None):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(16, 12, 16, 16)
+        v.setSpacing(10)
+
+        nav = QHBoxLayout()
+        nav.setContentsMargins(0, 0, 0, 0)
+        nav.setSpacing(5)
+        for m_key, label, glyph, tip in NAV_ITEMS:
+            nav.addWidget(
+                self._nav_pill(
+                    glyph,
+                    label,
+                    m_key == active_mode,
+                    tip,
+                    lambda _, m=m_key: self.go(m),
+                )
+            )
+        nav.addStretch()
+        sb = ibtn(G["search"], 30, 13, DARK, "#fff", lambda: self.open_launcher(True))
+        sb.setToolTip("Quick Launcher (Ctrl+Alt+Space · Ctrl+K)")
+        nav.addWidget(sb)
+        cg = ibtn(G["cog"], 30, 13, DARK, "#fff", self.settings_menu)
+        cg.setToolTip("Settings & Shortcuts")
+        nav.addWidget(cg)
+        v.addLayout(nav)
+
+        sep = QFrame()
+        sep.setFixedHeight(1)
+        sep.setStyleSheet("background:#1c1c1e")
+        v.addWidget(sep)
+
+        v.addWidget(inner, 1)
         return w
 
     def page_collapsed(self):
@@ -552,6 +618,14 @@ class Notch(QWidget):
         if self.mode in ("player", "timer", "system", "clipboard", "mixer", "bookmarks", "shelf", "notes"): self.collapse()
         else: self.go("timer" if self.t_run else "player")
 
+    def hotkey_mode(self, mode):
+        if self.mode == mode:
+            self.collapse()
+        else:
+            self.go(mode)
+            self.raise_()
+            force_focus(int(self.winId()))
+
     # ----- launcher -----
     def open_launcher(self, suggest=False):
         self.input.clear(); self.populate("", suggest, force_go=True)
@@ -571,12 +645,12 @@ class Notch(QWidget):
     def results_for(self, q):
         ql = q.strip().lower(); out = []
         if not ql:
-            return [R("File Shelf", "Utilities", None, G["shelf"], lambda: self.go("shelf")),
-                    R("Scratchpad", "Utilities", None, G["note"], lambda: self.go("notes")),
-                    R("System Monitor", "System", None, G["grid"], lambda: self.go("system")),
-                    R("Control Center", "Utilities", None, G["mixer"], lambda: self.go("mixer")),
-                    R("Clipboard History", "Utilities", None, G["grid"], lambda: self.go("clipboard")),
-                    R("Start 25 min focus", "Timer", None, G["timer"], lambda: self.start_timer(1500, "Focus"))]
+            return [R("Tasks & Scratchpad", "Utilities · Ctrl+Alt+T", None, G["tasks"], lambda: self.go("notes")),
+                    R("File Shelf", "Utilities · Ctrl+Alt+S", None, G["shelf"], lambda: self.go("shelf")),
+                    R("Control Center", "Utilities · Ctrl+Alt+M", None, G["mixer"], lambda: self.go("mixer")),
+                    R("Clipboard History", "Utilities · Ctrl+Alt+V", None, G["clip"], lambda: self.go("clipboard")),
+                    R("System Monitor", "System · Ctrl+Alt+P", None, G["sys"], lambda: self.go("system")),
+                    R("Start 25 min focus", "Timer · Ctrl+Alt+F", None, G["timer"], lambda: self.start_timer(1500, "Focus"))]
                     
         try:
             if re.match(r'^[\d\.\+\-\*\/\(\)\s\%\^]+$', ql) and any(op in ql for op in "+-*/%^"):
@@ -624,18 +698,20 @@ class Notch(QWidget):
         if m:
             ntxt = m.group(1).strip()
             out.append(R(f"Add note: {ntxt}", "Scratchpad", None, G["note"], lambda t=ntxt: self._quick_note(t)))
+        if any(k in ql for k in ("media", "music", "play", "song")):
+            out.append(R("Now Playing", "Media · Ctrl+Alt+N", None, G["music"], lambda: self.go("player")))
         if any(k in ql for k in ("note", "scratch", "memo", "todo", "task")):
-            out.append(R("Scratchpad & Tasks", "Utilities", None, G["note"], lambda: self.go("notes")))
+            out.append(R("Tasks & Scratchpad", "Utilities · Ctrl+Alt+T", None, G["tasks"], lambda: self.go("notes")))
         if any(k in ql for k in ("shelf", "drop", "park")):
-            out.append(R("File Shelf", "Utilities", None, G["shelf"], lambda: self.go("shelf")))
+            out.append(R("File Shelf", "Utilities · Ctrl+Alt+S", None, G["shelf"], lambda: self.go("shelf")))
         if "bookmark" in ql:
-            out.append(R("Bookmarks Manager", "Utilities", None, G["grid"], lambda: self.go("bookmarks")))
+            out.append(R("Bookmarks Manager", "Utilities", None, G["web"], lambda: self.go("bookmarks")))
         if ql in ("mute", "unmute", "volume", "mixer", "control"):
-            out.append(R("Control Center", "Utilities", None, G["mixer"], lambda: self.go("mixer")))
+            out.append(R("Control Center", "Utilities · Ctrl+Alt+M", None, G["mixer"], lambda: self.go("mixer")))
         if "clip" in ql or "hist" in ql:
-            out.append(R("Clipboard History", "Utilities", None, G["grid"], lambda: self.go("clipboard")))
+            out.append(R("Clipboard History", "Utilities · Ctrl+Alt+V", None, G["clip"], lambda: self.go("clipboard")))
         if "sys" in ql or "cpu" in ql or "ram" in ql or "bat" in ql:
-            out.append(R("System Monitor", "System", None, G["grid"], lambda: self.go("system")))
+            out.append(R("System Monitor", "System · Ctrl+Alt+P", None, G["sys"], lambda: self.go("system")))
             
         cands = [(n, p, None) for n, p in self.apps] + [(n, None, u) for n, u in SETTINGS]
         ranked = []
@@ -716,7 +792,7 @@ class Notch(QWidget):
             self.m["title"] = d["title"]; self.m["artist"] = d["artist"]
             if "thumb" in d: self.m["thumb"] = d["thumb"]
         fm = QFontMetrics(self.title.font())
-        self.title.setText(fm.elidedText(self.m["title"] or "Unknown", Qt.TextElideMode.ElideRight, 330))
+        self.title.setText(fm.elidedText(self.m["title"] or "Unknown", Qt.TextElideMode.ElideRight, 420))
         self.artist.setText(self.m["artist"] or ""); self.eq.playing = self.m["playing"]
         self.playb.setText(G["pause"] if self.m["playing"] else G["play"])
         if "thumb" in d: self.set_art(d["thumb"])
@@ -801,6 +877,24 @@ class Notch(QWidget):
         self.busy = True
         m = QMenu(self); m.setStyleSheet("QMenu{background:#1c1c1e;color:#fff;border:1px solid #2c2c2e;padding:6px}"
                                          "QMenu::item{padding:8px 22px;border-radius:6px}QMenu::item:selected{background:#2c2c2e}")
+        sc = m.addMenu("Keyboard Shortcuts")
+        sc.setStyleSheet(m.styleSheet())
+        for label, cb in (
+            ("Quick Launcher\tCtrl+Alt+Space", lambda: self.open_launcher(True)),
+            ("Media / Toggle Notch\tCtrl+Alt+N", lambda: self.go("player")),
+            ("Focus Timer\tCtrl+Alt+F", lambda: self.go("timer")),
+            ("File Shelf\tCtrl+Alt+S", lambda: self.go("shelf")),
+            ("Tasks & Scratchpad\tCtrl+Alt+T", lambda: self.go("notes")),
+            ("Control Center / Mixer\tCtrl+Alt+M", lambda: self.go("mixer")),
+            ("Clipboard History\tCtrl+Alt+V", lambda: self.go("clipboard")),
+            ("System Monitor\tCtrl+Alt+P", lambda: self.go("system")),
+        ):
+            sc.addAction(label).triggered.connect(cb)
+        sc.addSeparator()
+        sc.addAction("Switch Tabs (Inside Notch)\tCtrl+1..7").setEnabled(False)
+        sc.addAction("Open Launcher (Inside Notch)\tCtrl+K").setEnabled(False)
+        sc.addAction("Collapse Notch\tEsc").setEnabled(False)
+        m.addSeparator()
         a = m.addAction("Start with Windows"); a.setCheckable(True); a.setChecked(autostart())
         a.toggled.connect(lambda on: autostart(on)); m.addSeparator()
         m.addAction("Quit Notch").triggered.connect(QApplication.quit)
