@@ -91,8 +91,18 @@ class Notch(QWidget):
         self.sanim.finished.connect(self.settle)
         self.leave_t = QTimer(self, singleShot=True, interval=3000); self.leave_t.timeout.connect(self.auto_collapse)
         self._drag_leave_t = QTimer(self, singleShot=True, interval=450); self._drag_leave_t.timeout.connect(self._on_drag_leave_timeout)
-        for fn, ms in ((self.tick_ui, 250), (self.tick_timer, 1000), (self.sync_volume, 1000)):
+        self._sys_net = None
+        self._sys_ts = time.time()
+        self._sys_cpu_ready = False
+        try:
+            import psutil
+            psutil.cpu_percent(interval=None)
+            self._sys_net = psutil.net_io_counters()
+        except Exception:
+            pass
+        for fn, ms in ((self.tick_ui, 250), (self.tick_timer, 1000), (self.sync_volume, 1000), (self.sample_system, 1000)):
             t = QTimer(self); t.timeout.connect(fn); t.start(ms)
+        self.sample_system()
         QApplication.instance().aboutToQuit.connect(self.notes_page.flush_save)
         QApplication.instance().aboutToQuit.connect(self.control_page.cleanup)
         QApplication.instance().aboutToQuit.connect(self.media.stop)
@@ -363,24 +373,34 @@ class Notch(QWidget):
         self.list.hide(); self.foot.hide(); return w
 
     def page_system(self):
-        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 0, 0, 0)
-        hd = QLabel("System Monitor"); hd.setStyleSheet("font-size:22px;font-weight:700"); v.addWidget(hd)
-        v.addSpacing(30)
-        
+        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(8)
+        hr = QHBoxLayout()
+        hd = QLabel("System Monitor"); hd.setStyleSheet("font-size:22px;font-weight:700")
+        self.sys_net_lbl = QLabel("↓ 0 KB/s · ↑ 0 KB/s")
+        self.sys_net_lbl.setStyleSheet(f"background:{DARK};color:{GRAY};border-radius:10px;padding:4px 10px;font-size:11px;font-weight:600")
+        hr.addWidget(hd); hr.addStretch(); hr.addWidget(self.sys_net_lbl)
+        v.addLayout(hr)
+
         def make_stat(title, color):
-            row = QWidget(); hl = QHBoxLayout(row); hl.setContentsMargins(0,0,0,0)
-            lbl = QLabel(title); lbl.setFixedWidth(80); lbl.setStyleSheet("font-size:16px;font-weight:600;color:#8e8e93")
-            bar = Bar(color, 12, live=False, ro=True); bar.setFixedHeight(24)
-            val = QLabel("0%"); val.setFixedWidth(60); val.setAlignment(Qt.AlignmentFlag.AlignRight); val.setStyleSheet("font-size:16px;font-weight:600")
-            hl.addWidget(lbl); hl.addWidget(bar, 1); hl.addWidget(val)
-            return row, bar, val
-            
-        self.sys_cpu_row, self.sys_cpu_bar, self.sys_cpu_val = make_stat("CPU", "#ff3b30")
-        self.sys_ram_row, self.sys_ram_bar, self.sys_ram_val = make_stat("Memory", "#0a84ff")
+            card = QFrame()
+            card.setStyleSheet("background:#1c1c1e;border:1px solid #2c2c2e;border-radius:12px")
+            cl = QVBoxLayout(card); cl.setContentsMargins(12, 8, 12, 9); cl.setSpacing(5)
+            top = QHBoxLayout()
+            lbl = QLabel(title); lbl.setStyleSheet("border:none;font-size:13px;font-weight:700;color:#fff")
+            val = QLabel("--"); val.setAlignment(Qt.AlignmentFlag.AlignRight); val.setStyleSheet(f"border:none;font-size:12px;font-weight:600;color:{GRAY}")
+            top.addWidget(lbl); top.addStretch(); top.addWidget(val)
+            bar = Bar(color, 7, live=False, ro=True)
+            cl.addLayout(top); cl.addWidget(bar)
+            return card, bar, val
+
+        self.sys_cpu_row, self.sys_cpu_bar, self.sys_cpu_val = make_stat("CPU", "#ff453a")
+        self.sys_ram_row, self.sys_ram_bar, self.sys_ram_val = make_stat("Memory", BLUE)
+        self.sys_disk_row, self.sys_disk_bar, self.sys_disk_val = make_stat("Disk (C:)", "#ffd60a")
         self.sys_bat_row, self.sys_bat_bar, self.sys_bat_val = make_stat("Battery", "#34c759")
-        
+
         v.addWidget(self.sys_cpu_row)
         v.addWidget(self.sys_ram_row)
+        v.addWidget(self.sys_disk_row)
         v.addWidget(self.sys_bat_row)
         v.addStretch()
         return w
@@ -820,21 +840,61 @@ class Notch(QWidget):
         self.art.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.art.setStyleSheet(f"background:{DARK};border-radius:22px;color:{GRAY}")
 
+    def sample_system(self):
+        try:
+            import psutil
+            now = time.time()
+            cpu = psutil.cpu_percent(interval=None)
+            if not self._sys_cpu_ready:
+                self._sys_cpu_ready = True
+                cpu = 0.0
+            freq = psutil.cpu_freq()
+            vm = psutil.virtual_memory()
+            dk = psutil.disk_usage("C:/")
+            bat = psutil.sensors_battery()
+
+            net_now = psutil.net_io_counters()
+            dt = max(0.2, now - self._sys_ts)
+            if self._sys_net and net_now:
+                dl = max(0.0, (net_now.bytes_recv - self._sys_net.bytes_recv) / dt)
+                ul = max(0.0, (net_now.bytes_sent - self._sys_net.bytes_sent) / dt)
+            else:
+                dl = ul = 0.0
+            self._sys_net = net_now
+            self._sys_ts = now
+
+            def _fmt_rate(bps):
+                if bps >= 1024 * 1024:
+                    return f"{bps / (1024 * 1024):.1f} MB/s"
+                return f"{bps / 1024:.0f} KB/s"
+
+            self.sys_net_lbl.setText(f"↓ {_fmt_rate(dl)} · ↑ {_fmt_rate(ul)}")
+
+            ghz = f" · {freq.current / 1000:.2f} GHz" if freq and freq.current else ""
+            self.sys_cpu_val.setText(f"{cpu:.1f}%{ghz}")
+            self.sys_cpu_bar.set(cpu / 100.0)
+
+            gb = 1024 ** 3
+            self.sys_ram_val.setText(f"{vm.used / gb:.1f} / {vm.total / gb:.1f} GB ({vm.percent:.0f}%)")
+            self.sys_ram_bar.set(vm.percent / 100.0)
+
+            self.sys_disk_val.setText(f"{dk.percent:.0f}% · {dk.free / gb:.0f} GB free")
+            self.sys_disk_bar.set(dk.percent / 100.0)
+
+            if bat:
+                state = "Plugged in" if bat.power_plugged else "On battery"
+                if not bat.power_plugged and bat.secsleft > 0:
+                    mins = bat.secsleft // 60
+                    state = f"{mins // 60}h {mins % 60:02d}m left"
+                self.sys_bat_val.setText(f"{bat.percent}% · {state}")
+                self.sys_bat_bar.set(bat.percent / 100.0)
+            else:
+                self.sys_bat_val.setText("N/A")
+                self.sys_bat_bar.set(0)
+        except Exception:
+            pass
+
     def tick_ui(self):
-        if self.mode == "system":
-            try:
-                import psutil
-                cpu = psutil.cpu_percent()
-                mem = psutil.virtual_memory().percent
-                bat = psutil.sensors_battery()
-                self.sys_cpu_val.setText(f"{cpu}%"); self.sys_cpu_bar.set(cpu / 100.0)
-                self.sys_ram_val.setText(f"{mem}%"); self.sys_ram_bar.set(mem / 100.0)
-                if bat:
-                    self.sys_bat_val.setText(f"{bat.percent}%"); self.sys_bat_bar.set(bat.percent / 100.0)
-                else:
-                    self.sys_bat_val.setText("N/A"); self.sys_bat_bar.set(0)
-            except Exception: pass
-            return
         if self.mode != "player" and self.mode != "collapsed": return
         if self.m and self.m["end"] > 0:
             pos = self.m["pos"] + ((time.time() - self.m_ts) if self.m["playing"] else 0); pos = min(pos, self.m["end"])
