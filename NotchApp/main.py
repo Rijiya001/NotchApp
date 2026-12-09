@@ -18,6 +18,7 @@ from sys_media import get_volume, Media
 from sys_hotkey import HotKey
 from shelf import ShelfPage
 from notes import NotesPage
+from control_center import ControlCenterPage
 
 R = namedtuple("R", "title sub path glyph fn")
 
@@ -65,13 +66,20 @@ class Notch(QWidget):
             on_pin_toggle=self.toggle_pin,
             on_focus_task=lambda title: self.start_timer(1500, title[:28] or "Focus"),
         )
+        self.control_page = ControlCenterPage(
+            self.icons,
+            on_toggle_mute=self.toggle_mute,
+            on_set_volume=self.set_volume,
+            on_open_bookmarks=lambda: self.go("bookmarks"),
+            on_lock=lambda: subprocess.Popen(["rundll32.exe", "user32.dll,LockWorkStation"]),
+        )
         self.shelf_page.count_changed.connect(self.update_shelf_badge)
 
         self.content = QWidget(self); self.content.setGeometry(0, 0, self.W, self.H)
         self.pages = {"collapsed": self.page_collapsed(), "collapsed_v": self.page_collapsed_v(), "orb": self.page_collapsed_orb(), "player": self.shell(self.page_player(), "player"),
                       "timer": self.shell(self.page_timer(), "timer"), "launcher": self.page_launcher(),
                       "system": self.shell(self.page_system(), "system"), "clipboard": self.shell(self.page_clipboard(), "clipboard"),
-                      "mixer": self.shell(self.page_mixer(), "mixer"), "bookmarks": self.shell(self.page_bookmarks(), "mixer"),
+                      "mixer": self.shell(self.control_page, "mixer"), "bookmarks": self.shell(self.page_bookmarks(), "mixer"),
                       "shelf": self.shell(self.shelf_page, "shelf"), "notes": self.shell(self.notes_page, "notes")}
         for name, p in self.pages.items():
             p.setParent(self.content); w, h = self.SIZES[name]
@@ -86,6 +94,7 @@ class Notch(QWidget):
         for fn, ms in ((self.tick_ui, 250), (self.tick_timer, 1000), (self.sync_volume, 1000)):
             t = QTimer(self); t.timeout.connect(fn); t.start(ms)
         QApplication.instance().aboutToQuit.connect(self.notes_page.flush_save)
+        QApplication.instance().aboutToQuit.connect(self.control_page.cleanup)
         QApplication.instance().aboutToQuit.connect(self.media.stop)
         self.hot = HotKey()
         self.hot.fired_launcher.connect(self.hotkey_launcher)
@@ -143,7 +152,10 @@ class Notch(QWidget):
         else: an.start()
 
     def go(self, mode, h=None):
-        if mode == "mixer" and self.mode != "mixer": self.refresh_mixer()
+        if mode == "mixer" and self.mode != "mixer":
+            self.control_page.refresh_mixer()
+            self.control_page.sync_master(self.vol)
+            self.control_page.refresh_brightness()
         if mode == "bookmarks" and self.mode != "bookmarks": self.refresh_bookmarks_ui()
         prev_key = getattr(self, 'active_key', 'collapsed')
         if prev_key == "notes" and mode != "notes": self.notes_page.flush_save()
@@ -383,44 +395,6 @@ class Notch(QWidget):
         v.addWidget(self.clip_list)
         return w
 
-    def page_mixer(self):
-        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 0, 0, 0)
-        r = QHBoxLayout(); r.setContentsMargins(0, 0, 0, 0)
-        btn = QPushButton(G["back"]); btn.setFixedSize(32, 32); btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setStyleSheet("QPushButton{background:transparent;border:none;font-family:'Segoe MDL2 Assets';font-size:20px}")
-        btn.clicked.connect(lambda: self.go("player"))
-        hd = QLabel("Control Center"); hd.setStyleSheet("font-size:22px;font-weight:700")
-        r.addWidget(btn); r.addWidget(hd); r.addStretch()
-        v.addLayout(r)
-        
-        def chip(text, cb):
-            b = QPushButton(text); b.setFixedHeight(30); b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.setStyleSheet(f"QPushButton{{background:#2c2c2e;border-radius:15px;padding:0 15px;font-weight:600}}QPushButton:hover{{background:#3a3a3c}}")
-            b.clicked.connect(cb); return b
-            
-        togs = QHBoxLayout(); togs.setSpacing(8)
-        togs.addWidget(chip("Mute All", self.toggle_mute))
-        togs.addWidget(chip("WiFi", lambda _: os.startfile("ms-settings:network-wifi")))
-        togs.addWidget(chip("Bluetooth", lambda _: os.startfile("ms-settings:bluetooth")))
-        togs.addWidget(chip("Bookmarks", lambda _: self.go("bookmarks")))
-        togs.addStretch(); v.addLayout(togs)
-
-        togs2 = QHBoxLayout(); togs2.setSpacing(8)
-        togs2.addWidget(chip("File Shelf", lambda _: self.go("shelf")))
-        togs2.addWidget(chip("Scratchpad", lambda _: self.go("notes")))
-        togs2.addWidget(chip("Clipboard", lambda _: self.go("clipboard")))
-        togs2.addWidget(chip("System", lambda _: self.go("system")))
-        togs2.addStretch(); v.addLayout(togs2)
-        
-        self.mix_scroll = QScrollArea()
-        self.mix_scroll.setWidgetResizable(True)
-        self.mix_scroll.setStyleSheet("QScrollArea{background:transparent;border:none}")
-        self.mix_content = QWidget(); self.mix_content.setStyleSheet("background:transparent")
-        self.mix_v = QVBoxLayout(self.mix_content); self.mix_v.setContentsMargins(0, 10, 0, 0)
-        self.mix_scroll.setWidget(self.mix_content)
-        v.addWidget(self.mix_scroll, 1)
-        return w
-        
     def load_bookmarks(self):
         try:
             import json
@@ -499,27 +473,6 @@ class Notch(QWidget):
     def delete_bookmark(self, key):
         if key in self.bmarks:
             del self.bmarks[key]; self.save_bookmarks(); self.refresh_bookmarks_ui()
-
-    def refresh_mixer(self):
-        while self.mix_v.count():
-            item = self.mix_v.takeAt(0)
-            if item.widget(): item.widget().deleteLater()
-        try:
-            from pycaw.pycaw import AudioUtilities
-            for s in AudioUtilities.GetAllSessions():
-                if s.Process:
-                    name = s.Process.name()
-                    vol = s.SimpleAudioVolume
-                    row = QWidget(); h = QHBoxLayout(row); h.setContentsMargins(0, 0, 0, 0)
-                    lbl = QLabel(name[:15]); lbl.setFixedWidth(120); lbl.setStyleSheet("font-size:16px;font-weight:600")
-                    bar = Bar("#0a84ff", 16, live=True)
-                    bar.set(vol.GetMasterVolume())
-                    def make_cb(b=bar, v=vol): return lambda f: (v.SetMasterVolume(float(f), None), b.set(f))
-                    bar.changed.connect(make_cb())
-                    h.addWidget(lbl); h.addWidget(bar, 1)
-                    self.mix_v.addWidget(row)
-        except Exception: pass
-        self.mix_v.addStretch()
 
     def on_clipboard(self):
         txt = QApplication.clipboard().text()
@@ -923,18 +876,26 @@ class Notch(QWidget):
             if self.vol:
                 self.vbar.set(self.vol.GetMasterVolumeLevelScalar())
                 self.vicon.setText(G["mute"] if self.vol.GetMute() else G["vol"])
+                self.control_page.sync_master(self.vol)
         except Exception: 
             self.vol = None
 
     def set_volume(self, f):
         try: 
             if not self.vol: self.vol = get_volume()
-            if self.vol: self.vol.SetMasterVolumeLevelScalar(float(f), None)
+            if self.vol:
+                self.vol.SetMasterVolumeLevelScalar(float(f), None)
+                self.vbar.set(float(f))
+                self.control_page.sync_master(self.vol)
         except Exception: 
             self.vol = None
 
     def toggle_mute(self):
-        try: self.vol.SetMute(not self.vol.GetMute(), None)
+        try:
+            if not self.vol: self.vol = get_volume()
+            if self.vol:
+                self.vol.SetMute(not self.vol.GetMute(), None)
+                self.sync_volume()
         except Exception: pass
 
     # ----- timer -----
