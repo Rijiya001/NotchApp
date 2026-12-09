@@ -5,8 +5,8 @@ from pathlib import Path
 from urllib.parse import quote
 
 from PyQt6.QtCore import (Qt, QTimer, QThread, QObject, pyqtSignal, QPropertyAnimation, QVariantAnimation,
-                          QEasingCurve, QRect, QRectF, QPoint, QSize, QFileInfo, QEvent)
-from PyQt6.QtGui import QPainter, QColor, QPen, QPainterPath, QPixmap, QFont, QFontMetrics, QRegion, QCursor, QKeySequence, QShortcut
+                          QEasingCurve, QRect, QRectF, QPoint, QPointF, QSize, QFileInfo, QEvent)
+from PyQt6.QtGui import QPainter, QColor, QPen, QPainterPath, QPolygonF, QPixmap, QIcon, QFont, QFontMetrics, QRegion, QCursor, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
                              QLineEdit, QListWidget, QListWidgetItem, QMenu, QFileIconProvider,
                              QSizePolicy, QGraphicsOpacityEffect, QScrollArea, QFrame)
@@ -162,8 +162,6 @@ class Notch(QWidget):
         else: an.start()
 
     def go(self, mode, h=None):
-        if mode == "player" and self.m is None:
-            self.refresh_idle_summary()
         if mode == "mixer" and self.mode != "mixer":
             self.control_page.refresh_mixer()
             self.control_page.sync_master(self.vol)
@@ -311,9 +309,63 @@ class Notch(QWidget):
         v.addWidget(Mascot(28), 0, Qt.AlignmentFlag.AlignCenter)
         return w
 
+    def _brand_icon(self, kind, size=28):
+        pm = QPixmap(size, size)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if kind == "youtube":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#ff0000"))
+            p.drawRoundedRect(QRectF(1, size * 0.16, size - 2, size * 0.68), size * 0.2, size * 0.2)
+            p.setBrush(QColor("#ffffff"))
+            cx, cy = size * 0.52, size * 0.5
+            r = size * 0.16
+            tri = QPolygonF([
+                QPointF(cx - r * 0.65, cy - r * 0.9),
+                QPointF(cx - r * 0.65, cy + r * 0.9),
+                QPointF(cx + r * 0.95, cy),
+            ])
+            p.drawPolygon(tri)
+        elif kind == "spotify":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#1db954"))
+            p.drawEllipse(QRectF(1, 1, size - 2, size - 2))
+            pen = QPen(QColor("#000000"), max(2.0, size * 0.085), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for y_off, span, bend in ((0.37, 0.28, 0.08), (0.52, 0.23, 0.06), (0.66, 0.18, 0.05)):
+                path = QPainterPath()
+                x0 = size * (0.5 - span)
+                x1 = size * (0.5 + span)
+                y = size * y_off
+                path.moveTo(x0, y + size * 0.02)
+                path.quadTo(size * 0.5, y - size * bend, x1, y + size * 0.03)
+                p.drawPath(path)
+        p.end()
+        return pm
+
+    def _open_in_brave(self, url):
+        import shutil
+        candidates = [
+            shutil.which("brave"),
+            shutil.which("brave-browser"),
+            os.path.join(os.environ.get("ProgramFiles", ""), "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+            os.path.join(os.environ.get("ProgramFiles(x86)", ""), "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+            os.path.join(os.environ.get("LocalAppData", ""), "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+        ]
+        for exe in candidates:
+            if exe and os.path.exists(exe):
+                try:
+                    subprocess.Popen([exe, url])
+                    return
+                except Exception:
+                    pass
+        webbrowser.open(url)
+
     def page_player(self):
         w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(10)
-        self.player_hd = QLabel("Media Hub"); self.player_hd.setStyleSheet("font-size:22px;font-weight:700"); v.addWidget(self.player_hd)
+        hd = QLabel("Now Playing"); hd.setStyleSheet("font-size:22px;font-weight:700"); v.addWidget(hd)
 
         # ----- Active Now Playing view -----
         self.player_active = QWidget()
@@ -337,91 +389,61 @@ class Notch(QWidget):
         self.player_active.hide()
         v.addWidget(self.player_active, 1)
 
-        # ----- Idle Media Hub view -----
+        # ----- Minimal Idle view -----
         self.player_idle = QWidget()
-        idl = QHBoxLayout(self.player_idle); idl.setContentsMargins(0, 0, 0, 0); idl.setSpacing(16)
+        idl = QHBoxLayout(self.player_idle); idl.setContentsMargins(0, 4, 0, 4); idl.setSpacing(24)
 
-        clock_card = QFrame()
-        clock_card.setFixedWidth(188)
-        clock_card.setStyleSheet("QFrame{background:#161618;border:1px solid #2c2c2e;border-radius:18px}")
-        cc = QVBoxLayout(clock_card); cc.setContentsMargins(12, 14, 12, 14); cc.setSpacing(6)
-        cc.addWidget(Mascot(34), 0, Qt.AlignmentFlag.AlignCenter)
-        sb_pill = QLabel("STANDBY")
-        sb_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        sb_pill.setStyleSheet(f"border:none;background:#232326;color:{GRAY};border-radius:8px;padding:2px 8px;font-size:10px;font-weight:700;letter-spacing:1px")
-        cc.addWidget(sb_pill, 0, Qt.AlignmentFlag.AlignCenter)
-        cc.addStretch()
-        self.idle_clock = QLabel("12:00 PM")
-        self.idle_clock.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.idle_clock.setStyleSheet("border:none;font-size:24px;font-weight:700;color:#fff")
-        self.idle_date = QLabel("")
-        self.idle_date.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.idle_date.setStyleSheet(f"border:none;font-size:12px;font-weight:600;color:{GRAY}")
-        cc.addWidget(self.idle_clock)
-        cc.addWidget(self.idle_date)
-        idl.addWidget(clock_card)
+        mascot_card = QFrame()
+        mascot_card.setFixedSize(142, 142)
+        mascot_card.setStyleSheet("QFrame{background:#141416;border:1px solid #242426;border-radius:26px}")
+        mc = QVBoxLayout(mascot_card); mc.setContentsMargins(0, 0, 0, 0)
+        mc.addWidget(Mascot(72), 0, Qt.AlignmentFlag.AlignCenter)
+        idl.addWidget(mascot_card, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        rc = QVBoxLayout(); rc.setSpacing(10)
-        rt = QLabel("Ready for Music"); rt.setStyleSheet("font-size:19px;font-weight:700;color:#fff")
-        rs = QLabel("Jump back into a player or check your workspace"); rs.setStyleSheet(f"font-size:12px;color:{GRAY}")
-        rc.addWidget(rt); rc.addWidget(rs)
+        rc = QVBoxLayout(); rc.setSpacing(6)
+        rc.addStretch()
+        rt = QLabel("Nothing playing"); rt.setStyleSheet("font-size:22px;font-weight:700;color:#fff")
+        rs = QLabel("Open YouTube or Spotify to listen"); rs.setStyleSheet(f"font-size:13px;color:{GRAY}")
+        rc.addWidget(rt); rc.addWidget(rs); rc.addSpacing(10)
 
-        qrow = QHBoxLayout(); qrow.setSpacing(8)
-        res_btn = QPushButton("Resume")
-        res_btn.setFixedHeight(32)
-        res_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        res_btn.setStyleSheet(
-            f"QPushButton{{background:{BLUE};color:#fff;border:none;border-radius:16px;padding:0 14px;font-size:12px;font-weight:700}}"
-            "QPushButton:hover{background:#2997ff}"
-        )
-        res_btn.clicked.connect(lambda: self.media.cmd("toggle"))
-        qrow.addWidget(res_btn)
-
-        for label, accent, url in (
-            ("YT Music", "#ff453a", "https://music.youtube.com"),
-            ("Spotify", "#1db954", "https://open.spotify.com"),
-            ("YouTube", "#ff3b30", "https://youtube.com"),
+        apps_row = QHBoxLayout(); apps_row.setSpacing(12)
+        for kind, label, accent, url in (
+            ("youtube", "YouTube", "#ff0000", "https://youtube.com"),
+            ("spotify", "Spotify", "#1db954", "https://open.spotify.com"),
         ):
-            b = QPushButton(label)
-            b.setFixedHeight(32)
+            b = QPushButton()
+            b.setFixedHeight(44)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setToolTip(f"Open {label} in Brave")
             b.setStyleSheet(
-                f"QPushButton{{background:#1c1c1e;color:#fff;border:1px solid #2c2c2e;border-radius:16px;padding:0 12px;font-size:12px;font-weight:600}}"
-                f"QPushButton:hover{{border-color:{accent};background:#252528}}"
+                f"QPushButton{{background:#1c1c1e;border:1px solid #2c2c2e;border-radius:22px}}"
+                f"QPushButton:hover{{border-color:{accent};background:#242427}}"
             )
-            b.clicked.connect(lambda _, u=url: webbrowser.open(u))
-            qrow.addWidget(b)
-        qrow.addStretch()
-        rc.addLayout(qrow)
-
-        snap = QHBoxLayout(); snap.setSpacing(8)
-        def make_stat_pill(cb):
-            b = QPushButton("")
-            b.setFixedHeight(32)
-            b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.setStyleSheet(
-                "QPushButton{background:#161618;color:#fff;border:1px solid #2c2c2e;border-radius:12px;padding:0 12px;font-size:12px;font-weight:600}"
-                "QPushButton:hover{background:#232326;border-color:#3a3a3c}"
-            )
-            b.clicked.connect(cb)
-            return b
-
-        self.idle_tasks_btn = make_stat_pill(lambda: self.go("notes"))
-        self.idle_shelf_btn = make_stat_pill(lambda: self.go("shelf"))
-        focus_pill = make_stat_pill(lambda: self.start_timer(1500, "Focus"))
-        focus_pill.setText("25m Focus")
-        snap.addWidget(self.idle_tasks_btn)
-        snap.addWidget(self.idle_shelf_btn)
-        snap.addWidget(focus_pill)
-        snap.addStretch()
-        rc.addLayout(snap)
+            bl = QHBoxLayout(b)
+            bl.setContentsMargins(14, 0, 18, 0)
+            bl.setSpacing(9)
+            ic = QLabel()
+            ic.setPixmap(self._brand_icon(kind, 26))
+            ic.setFixedSize(26, 26)
+            ic.setStyleSheet("background:transparent")
+            ic.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            tx = QLabel(label)
+            tx.setStyleSheet("color:#fff;background:transparent;font-size:13px;font-weight:600")
+            tx.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            bl.addWidget(ic)
+            bl.addWidget(tx)
+            b.setFixedWidth(26 + tx.sizeHint().width() + 42)
+            b.clicked.connect(lambda _, u=url: self._open_in_brave(u))
+            apps_row.addWidget(b)
+        apps_row.addStretch()
+        rc.addLayout(apps_row)
         rc.addStretch()
         idl.addLayout(rc, 1)
         v.addWidget(self.player_idle, 1)
 
         vr = QHBoxLayout(); self.vicon = QLabel(G["vol"]); self.vicon.setFont(icon_font(18)); vr.addWidget(self.vicon)
         self.vbar = Bar("#e5e5ea", 22, live=True); self.vbar.changed.connect(self.set_volume); vr.addWidget(self.vbar, 1)
-        v.addLayout(vr); self.set_art(None); self.refresh_idle_summary(); return w
+        v.addLayout(vr); self.set_art(None); return w
 
     def page_timer(self):
         w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 0, 0, 0)
@@ -908,33 +930,14 @@ class Notch(QWidget):
             except Exception: pass
 
     # ----- media / volume -----
-    def refresh_idle_summary(self):
-        if not hasattr(self, "idle_clock"):
-            return
-        from datetime import datetime
-        now = datetime.now()
-        self.idle_clock.setText(now.strftime("%I:%M %p").lstrip("0"))
-        self.idle_date.setText(now.strftime("%a, %b %d"))
-        pending = sum(
-            sum(1 for x in t.get("tasks", []) if not x.get("done"))
-            for t in self.notes_page.tabs
-            if self.notes_page.is_tasks_tab(t)
-        )
-        shelf_n = len(self.shelf_page.items)
-        self.idle_tasks_btn.setText(f"{pending} Task" + ("" if pending == 1 else "s"))
-        self.idle_shelf_btn.setText(f"{shelf_n} Shelf File" + ("" if shelf_n == 1 else "s"))
-
     def on_media(self, d):
         if d.get("none"):
             self.m = None; self.title.setText("Nothing playing"); self.artist.setText("Play something in any app")
             self.eq.playing = False; self.playb.setText(G["play"]); self.set_art(None)
-            self.player_hd.setText("Media Hub")
             self.player_active.hide()
             self.player_idle.show()
-            self.refresh_idle_summary()
             return
         self.m_rx_ts = time.time()
-        self.player_hd.setText("Now Playing")
         self.player_idle.hide()
         self.player_active.show()
         if not self.m or self.m["title"] != d["title"] or self.m["playing"] != d["playing"] or abs(self.m["pos"] - d["pos"]) > 3:
@@ -1012,8 +1015,6 @@ class Notch(QWidget):
     def tick_ui(self):
         if self.m and self.m_rx_ts and (time.time() - self.m_rx_ts) > 5.0:
             self.on_media({"none": True})
-        if self.mode == "player" and self.m is None:
-            self.refresh_idle_summary()
         if self.mode != "player" and self.mode != "collapsed": return
         if self.m and self.m["end"] > 0:
             pos = self.m["pos"] + ((time.time() - self.m_ts) if self.m["playing"] else 0); pos = min(pos, self.m["end"])
