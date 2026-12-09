@@ -19,6 +19,7 @@ from sys_hotkey import HotKey
 from shelf import ShelfPage
 from notes import NotesPage
 from control_center import ControlCenterPage
+from clipboard_page import ClipboardPage
 
 R = namedtuple("R", "title sub path glyph fn")
 
@@ -57,8 +58,6 @@ class Notch(QWidget):
         self.t_left = self.t_total = 0; self.t_run = False; self.t_label = "Timer"
         self.sw, self.sh = 300.0, 36.0; self.s0 = self.s1 = (300.0, 36.0); self.fades = {}
         self.media = Media(); self.media.updated.connect(self.on_media)
-        self.clip_history = []
-        QApplication.clipboard().dataChanged.connect(self.on_clipboard)
 
         self.shelf_page = ShelfPage(self.icons, on_busy=self.set_busy, on_pin_toggle=self.toggle_pin)
         self.notes_page = NotesPage(
@@ -73,12 +72,13 @@ class Notch(QWidget):
             on_open_bookmarks=lambda: self.go("bookmarks"),
             on_lock=lambda: subprocess.Popen(["rundll32.exe", "user32.dll,LockWorkStation"]),
         )
+        self.clip_page = ClipboardPage(on_collapse=self.collapse)
         self.shelf_page.count_changed.connect(self.update_shelf_badge)
 
         self.content = QWidget(self); self.content.setGeometry(0, 0, self.W, self.H)
         self.pages = {"collapsed": self.page_collapsed(), "collapsed_v": self.page_collapsed_v(), "orb": self.page_collapsed_orb(), "player": self.shell(self.page_player(), "player"),
                       "timer": self.shell(self.page_timer(), "timer"), "launcher": self.page_launcher(),
-                      "system": self.shell(self.page_system(), "system"), "clipboard": self.shell(self.page_clipboard(), "clipboard"),
+                      "system": self.shell(self.page_system(), "system"), "clipboard": self.shell(self.clip_page, "clipboard"),
                       "mixer": self.shell(self.control_page, "mixer"), "bookmarks": self.shell(self.page_bookmarks(), "mixer"),
                       "shelf": self.shell(self.shelf_page, "shelf"), "notes": self.shell(self.notes_page, "notes")}
         for name, p in self.pages.items():
@@ -385,16 +385,6 @@ class Notch(QWidget):
         v.addStretch()
         return w
 
-    def page_clipboard(self):
-        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 0, 0, 0)
-        hd = QLabel("Clipboard History"); hd.setStyleSheet("font-size:22px;font-weight:700"); v.addWidget(hd)
-        self.clip_list = QListWidget(); self.clip_list.setFrameShape(QListWidget.Shape.NoFrame)
-        self.clip_list.setStyleSheet("QListWidget{background:transparent;border:none;outline:none}"
-                                     "QListWidget::item{border-radius:8px;padding:8px}QListWidget::item:selected{background:#06121f}")
-        self.clip_list.itemClicked.connect(self.paste_clip)
-        v.addWidget(self.clip_list)
-        return w
-
     def load_bookmarks(self):
         try:
             import json
@@ -473,25 +463,6 @@ class Notch(QWidget):
     def delete_bookmark(self, key):
         if key in self.bmarks:
             del self.bmarks[key]; self.save_bookmarks(); self.refresh_bookmarks_ui()
-
-    def on_clipboard(self):
-        txt = QApplication.clipboard().text()
-        if txt and txt.strip() and (not self.clip_history or self.clip_history[0] != txt):
-            self.clip_history.insert(0, txt)
-            if len(self.clip_history) > 20: self.clip_history.pop()
-            self.clip_list.clear()
-            for c in self.clip_history:
-                it = QListWidgetItem(c.replace('\n', ' ')[:100] + ('...' if len(c) > 100 else ''))
-                it.setData(Qt.ItemDataRole.UserRole, c)
-                self.clip_list.addItem(it)
-
-    def paste_clip(self, item):
-        txt = item.data(Qt.ItemDataRole.UserRole)
-        if txt:
-            QApplication.clipboard().blockSignals(True)
-            QApplication.clipboard().setText(txt)
-            QApplication.clipboard().blockSignals(False)
-            self.collapse()
 
     # ----- window behaviour -----
     def set_busy(self, v):
