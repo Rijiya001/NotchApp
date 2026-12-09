@@ -642,23 +642,40 @@ class Notch(QWidget):
         self.notes_page.append_quick_task(text)
         self.go("notes")
 
+    def _match_score(self, ql, terms):
+        best = None
+        for t in terms:
+            tl = t.lower()
+            if tl.startswith(ql):
+                s = 0
+            elif any(w.startswith(ql) for w in re.split(r"\W+", tl) if w):
+                s = 1
+            elif len(ql) >= 2 and ql in tl:
+                s = 2
+            else:
+                continue
+            if best is None or s < best:
+                best = s
+        return best
+
     def results_for(self, q):
         ql = q.strip().lower(); out = []
         if not ql:
-            return [R("Tasks & Scratchpad", "Utilities · Ctrl+Alt+T", None, G["tasks"], lambda: self.go("notes")),
-                    R("File Shelf", "Utilities · Ctrl+Alt+S", None, G["shelf"], lambda: self.go("shelf")),
-                    R("Control Center", "Utilities · Ctrl+Alt+M", None, G["mixer"], lambda: self.go("mixer")),
-                    R("Clipboard History", "Utilities · Ctrl+Alt+V", None, G["clip"], lambda: self.go("clipboard")),
-                    R("System Monitor", "System · Ctrl+Alt+P", None, G["sys"], lambda: self.go("system")),
-                    R("Start 25 min focus", "Timer · Ctrl+Alt+F", None, G["timer"], lambda: self.start_timer(1500, "Focus"))]
-                    
+            return [R("Tasks & Scratchpad", "Notch · Ctrl+Alt+T", None, G["tasks"], lambda: self.go("notes")),
+                    R("File Shelf", "Notch · Ctrl+Alt+S", None, G["shelf"], lambda: self.go("shelf")),
+                    R("Control Center", "Notch · Ctrl+Alt+M", None, G["mixer"], lambda: self.go("mixer")),
+                    R("Clipboard History", "Notch · Ctrl+Alt+V", None, G["clip"], lambda: self.go("clipboard")),
+                    R("System Monitor", "Notch · Ctrl+Alt+P", None, G["sys"], lambda: self.go("system")),
+                    R("Start 25 min focus", "Notch · Ctrl+Alt+F", None, G["timer"], lambda: self.start_timer(1500, "Focus"))]
+
+        # 1. NotchApp instant commands (calculator, unit conversion, timers, quick add)
         try:
             if re.match(r'^[\d\.\+\-\*\/\(\)\s\%\^]+$', ql) and any(op in ql for op in "+-*/%^"):
                 res = eval(ql.replace('^', '**'))
                 val = f"{res:g}" if isinstance(res, float) else str(res)
-                out.append(R(f"= {val}", "Calculator", None, "\uE8EF", lambda v=val: self.copy_and_collapse(v)))
+                out.append(R(f"= {val}", "Notch · Calculator", None, "\uE8EF", lambda v=val: self.copy_and_collapse(v)))
         except Exception: pass
-        
+
         m = re.match(r'^([\d\.]+)\s*(kg|lbs|c|f|km|mi|m|cm|in|ft)\s*(?:to|in)\s*(kg|lbs|c|f|km|mi|m|cm|in|ft)$', ql)
         if m:
             v, u1, u2 = float(m.group(1)), m.group(2), m.group(3)
@@ -673,46 +690,61 @@ class Notch(QWidget):
             if c_key in convs:
                 ans = convs[c_key](v)
                 val = f"{ans:.2f} {u2}"
-                out.append(R(f"= {val}", "Unit Conversion", None, "\uE8EF", lambda v=val: self.copy_and_collapse(v)))
+                out.append(R(f"= {val}", "Notch · Unit Conversion", None, "\uE8EF", lambda v=val: self.copy_and_collapse(v)))
 
-        if ql in getattr(self, "bmarks", {}):
-            bm = self.bmarks[ql]
-            name, url, app = bm["name"], bm["url"], bm["app"]
-            def open_bm(u=url, a=app):
-                if a.lower() == "default": webbrowser.open(u)
-                else:
-                    try: subprocess.Popen(f'start {a} "{u}"', shell=True)
-                    except Exception: webbrowser.open(u)
-            out.append(R(f"Open {name}", f"Bookmark ({app})", None, G["web"], open_bm))
-
-        m = re.match(r"^(timer|focus)\s*(\d+)?", ql)
+        m = re.match(r"^(timer|focus)\s*(\d+)?$", ql)
         if m:
             n = int(m.group(2) or (25 if m.group(1) == "focus" else 10))
-            out.append(R(f"Start {n} min {m.group(1)}", "Timer", None, G["timer"],
+            out.append(R(f"Start {n} min {m.group(1)}", "Notch · Timer", None, G["timer"],
                          lambda n=n, l=m.group(1).title(): self.start_timer(n * 60, l)))
         m = re.match(r"^(?:todo|task)\s+(.+)$", q.strip(), re.IGNORECASE)
         if m:
             ttxt = m.group(1).strip()
-            out.append(R(f"Add task: {ttxt}", "Tasks", None, G["check"], lambda t=ttxt: self._quick_task(t)))
+            out.append(R(f"Add task: {ttxt}", "Notch · Tasks", None, G["check"], lambda t=ttxt: self._quick_task(t)))
         m = re.match(r"^note\s+(.+)$", q.strip(), re.IGNORECASE)
         if m:
             ntxt = m.group(1).strip()
-            out.append(R(f"Add note: {ntxt}", "Scratchpad", None, G["note"], lambda t=ntxt: self._quick_note(t)))
-        if any(k in ql for k in ("media", "music", "play", "song")):
-            out.append(R("Now Playing", "Media · Ctrl+Alt+N", None, G["music"], lambda: self.go("player")))
-        if any(k in ql for k in ("note", "scratch", "memo", "todo", "task")):
-            out.append(R("Tasks & Scratchpad", "Utilities · Ctrl+Alt+T", None, G["tasks"], lambda: self.go("notes")))
-        if any(k in ql for k in ("shelf", "drop", "park")):
-            out.append(R("File Shelf", "Utilities · Ctrl+Alt+S", None, G["shelf"], lambda: self.go("shelf")))
-        if "bookmark" in ql:
-            out.append(R("Bookmarks Manager", "Utilities", None, G["web"], lambda: self.go("bookmarks")))
-        if ql in ("mute", "unmute", "volume", "mixer", "control"):
-            out.append(R("Control Center", "Utilities · Ctrl+Alt+M", None, G["mixer"], lambda: self.go("mixer")))
-        if "clip" in ql or "hist" in ql:
-            out.append(R("Clipboard History", "Utilities · Ctrl+Alt+V", None, G["clip"], lambda: self.go("clipboard")))
-        if "sys" in ql or "cpu" in ql or "ram" in ql or "bat" in ql:
-            out.append(R("System Monitor", "System · Ctrl+Alt+P", None, G["sys"], lambda: self.go("system")))
-            
+            out.append(R(f"Add note: {ntxt}", "Notch · Scratchpad", None, G["note"], lambda t=ntxt: self._quick_note(t)))
+
+        # 2. NotchApp built-in features (always prioritized above laptop apps & files)
+        notch_features = [
+            ("File Shelf", "Notch · Utilities · Ctrl+Alt+S", G["shelf"], ("shelf", "file shelf", "drop", "park", "tray"), lambda: self.go("shelf")),
+            ("Now Playing", "Notch · Media · Ctrl+Alt+N", G["music"], ("media", "music", "now playing", "player", "song", "audio"), lambda: self.go("player")),
+            ("Tasks & Scratchpad", "Notch · Utilities · Ctrl+Alt+T", G["tasks"], ("tasks", "todo", "notes", "scratchpad", "checklist", "memo"), lambda: self.go("notes")),
+            ("Focus Timer", "Notch · Timer · Ctrl+Alt+F", G["timer"], ("timer", "focus", "pomodoro", "countdown", "alarm"), lambda: self.go("timer")),
+            ("Control Center & Mixer", "Notch · Utilities · Ctrl+Alt+M", G["mixer"], ("mixer", "control center", "volume", "sound mixer"), lambda: self.go("mixer")),
+            ("Clipboard History", "Notch · Utilities · Ctrl+Alt+V", G["clip"], ("clipboard", "clips", "history", "paste", "copied"), lambda: self.go("clipboard")),
+            ("System Monitor", "Notch · System · Ctrl+Alt+P", G["sys"], ("system monitor", "cpu", "ram", "memory", "battery", "stats"), lambda: self.go("system")),
+            ("Bookmarks Manager", "Notch · Utilities", G["web"], ("bookmarks", "links", "urls", "favorites"), lambda: self.go("bookmarks")),
+            ("Mute / Unmute All", "Notch · Quick Action", G["mute"], ("mute", "unmute", "silence"), self.toggle_mute),
+            ("Lock PC", "Notch · System Action", G["lock"], ("lock pc", "lock screen"), lambda: subprocess.Popen(["rundll32.exe", "user32.dll,LockWorkStation"])),
+        ]
+        feat_hits = []
+        for idx, (title, sub, glyph, kws, fn) in enumerate(notch_features):
+            sc = self._match_score(ql, (title,) + kws)
+            if sc is not None:
+                feat_hits.append((sc, idx, R(title, sub, None, glyph, fn)))
+        feat_hits.sort(key=lambda x: (x[0], x[1]))
+        for _, _, r in feat_hits:
+            out.append(r)
+
+        # 3. NotchApp saved bookmarks (also prioritized above laptop apps & files)
+        bm_hits = []
+        for sc_key, bm in getattr(self, "bmarks", {}).items():
+            name, url, app = bm["name"], bm["url"], bm["app"]
+            sc = self._match_score(ql, (sc_key, name))
+            if sc is not None:
+                def open_bm(u=url, a=app):
+                    if a.lower() == "default": webbrowser.open(u)
+                    else:
+                        try: subprocess.Popen(f'start {a} "{u}"', shell=True)
+                        except Exception: webbrowser.open(u)
+                bm_hits.append((sc, len(name), R(f"Open {name}", f"Notch · Bookmark ({app})", None, G["web"], open_bm)))
+        bm_hits.sort(key=lambda x: (x[0], x[1]))
+        for _, _, r in bm_hits:
+            out.append(r)
+
+        # 4. Laptop apps & Windows Settings (lower priority than NotchApp features)
         cands = [(n, p, None) for n, p in self.apps] + [(n, None, u) for n, u in SETTINGS]
         ranked = []
         for n, p, u in cands:
@@ -720,26 +752,29 @@ class Notch(QWidget):
             s = 0 if nl.startswith(ql) else 1 if any(x.startswith(ql) for x in re.split(r"\W+", nl)) else 2 if ql in nl else None
             if s is not None: ranked.append((s, len(n), n, p, u))
         ranked.sort()
-        for s, _, n, p, u in ranked[:max(5 - len(out), 0)]:
+        for s, _, n, p, u in ranked[:max(6 - len(out), 0)]:
             if p: out.append(R(n, "App", p, None, lambda p=p: os.startfile(p)))
             else: out.append(R(n, "System Settings", None, G["cog"], lambda u=u: os.startfile(u)))
-            
+
+        # 5. Laptop files on Desktop / Documents (lowest local priority)
         if len(ql) >= 3 and len(out) < 6:
             try:
                 home = Path.home()
                 for d in (home / 'Desktop', home / 'Documents'):
                     if not d.exists(): continue
                     for f in d.iterdir():
-                        if ql in f.name.lower() and len(out) < 7:
+                        if ql in f.name.lower() and len(out) < 6:
                             out.append(R(f.name, f"File - {d.name}", str(f), None, lambda f=str(f): os.startfile(f)))
             except Exception: pass
 
-        if not out or not any(r.sub in ("App", "Calculator", "Unit Conversion", "Bookmark", "System Settings", "Scratchpad", "Tasks") or r.sub.startswith("File") for r in out):
-            if re.match(r"^[\w-]+(\.[\w-]+)+(/\S*)?$", ql):
-                out.append(R(f"Open {q.strip()}", "Website", None, G["web"], lambda: webbrowser.open("https://" + q.strip())))
+        # 6. Web fallback (only when no NotchApp feature, app, setting, or file matched, or explicit domain)
+        is_domain = bool(re.match(r"^[\w-]+(\.[\w-]+)+(/\S*)?$", ql))
+        if is_domain and len(out) < 6:
+            out.append(R(f"Open {q.strip()}", "Website", None, G["web"], lambda: webbrowser.open("https://" + q.strip())))
+        if not out:
             out.append(R(f"Search Google for '{q.strip()}'", "Web Search", None, G["search"],
                          lambda: webbrowser.open("https://www.google.com/search?q=" + quote(q.strip()))))
-        return out
+        return out[:6]
 
     def populate(self, q, force=False, force_go=False):
         self.results = self.results_for(q) if (q.strip() or force) else []
