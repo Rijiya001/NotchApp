@@ -47,7 +47,7 @@ class Notch(QWidget):
         scr = QApplication.primaryScreen().geometry()
         self.move(scr.x() + (scr.width() - self.W) // 2, scr.y())
 
-        self.mode, self.m, self.m_ts, self.busy = "collapsed", None, 0, False
+        self.mode, self.m, self.m_ts, self.m_rx_ts, self.busy = "collapsed", None, 0, 0, False
         self.pinned = False
         self.dragging = False
         self._drag_auto_opened = False
@@ -822,6 +822,7 @@ class Notch(QWidget):
         if d.get("none"):
             self.m = None; self.title.setText("Nothing playing"); self.artist.setText("Play something in any app")
             self.eq.playing = False; self.playb.setText(G["play"]); self.set_art(None); return
+        self.m_rx_ts = time.time()
         if not self.m or self.m["title"] != d["title"] or self.m["playing"] != d["playing"] or abs(self.m["pos"] - d["pos"]) > 3:
             self.m = d; self.m_ts = time.time()
         else:
@@ -895,6 +896,8 @@ class Notch(QWidget):
             pass
 
     def tick_ui(self):
+        if self.m and self.m_rx_ts and (time.time() - self.m_rx_ts) > 5.0:
+            self.on_media({"none": True})
         if self.mode != "player" and self.mode != "collapsed": return
         if self.m and self.m["end"] > 0:
             pos = self.m["pos"] + ((time.time() - self.m_ts) if self.m["playing"] else 0); pos = min(pos, self.m["end"])

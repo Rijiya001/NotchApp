@@ -18,6 +18,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 [Console]::InputEncoding = [System.Text.Encoding]::UTF8
 
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
+Add-Type -AssemblyName System.Windows.Forms
 $asTaskGen = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
     $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
 })[0]
@@ -58,8 +59,18 @@ $lastKey = $null
 $tries = 0
 $tick = 0
 $curSession = $null
+$polls = 0
+
+function Emit-None {
+    [Console]::Out.WriteLine('{"none":true}')
+    [Console]::Out.Flush()
+    $script:lastKey = $null
+    $script:tries = 0
+    $script:curSession = $null
+}
 
 while ($true) {
+    [System.Windows.Forms.Application]::DoEvents()
     $cmd = $null
     while ($cmdQueue.TryDequeue([ref]$cmd)) {
         $sCmd = $curSession
@@ -80,66 +91,88 @@ while ($true) {
 
     if ($tick -ge 10 -or $tick -eq 0) {
         $tick = 0
+        $polls++
         try {
+            if ($polls % 5 -eq 0) {
+                $fresh = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
+                if ($fresh) { $mgr = $fresh }
+            }
             $s = $mgr.GetCurrentSession()
+            if (-not $s) {
+                $sessions = $mgr.GetSessions()
+                if ($sessions -and $sessions.Count -gt 0) {
+                    foreach ($cand in $sessions) {
+                        $ci = $cand.GetPlaybackInfo()
+                        if ($ci -and [int]$ci.PlaybackStatus -eq 4) { $s = $cand; break }
+                    }
+                    if (-not $s) { $s = $sessions[0] }
+                }
+            }
             $curSession = $s
             if (-not $s) {
-                [Console]::Out.WriteLine('{"none":true}')
-                [Console]::Out.Flush()
-                $lastKey = $null
-                $tries = 0
+                Emit-None
             } else {
-                $props = Await ($s.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
                 $info = $s.GetPlaybackInfo()
-                $tl = $s.GetTimelineProperties()
-                $title = if ($props -and $props.Title) { [string]$props.Title } else { '' }
-                $artist = if ($props -and $props.Artist) { [string]$props.Artist } else { '' }
-                $playing = $false
-                if ($info) { $playing = ([int]$info.PlaybackStatus -eq 4) }
-                $pos = 0.0
-                $end = 0.0
-                if ($tl) {
-                    $pos = [double]$tl.Position.TotalSeconds
-                    $end = [double]($tl.EndTime - $tl.StartTime).TotalSeconds
-                }
-                $obj = @{
-                    title = $title
-                    artist = $artist
-                    playing = $playing
-                    pos = $pos
-                    end = $end
-                }
-                $key = "$title`n$artist"
-                if ($key -ne $lastKey) {
-                    $thumbB64 = $null
-                    if ($props -and $props.Thumbnail) {
-                        try {
-                            $st = Await ($props.Thumbnail.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType])
-                            if ($st) {
-                                $netStream = $asStream.Invoke($null, @($st))
-                                $ms = New-Object System.IO.MemoryStream
-                                $netStream.CopyTo($ms)
-                                $bytes = $ms.ToArray()
-                                $netStream.Dispose()
-                                $ms.Dispose()
-                                if ($bytes -and $bytes.Length -gt 0) {
-                                    $thumbB64 = [Convert]::ToBase64String($bytes)
-                                }
+                $status = if ($info) { [int]$info.PlaybackStatus } else { 0 }
+                if ($status -eq 0) {
+                    Emit-None
+                } else {
+                    $props = Await ($s.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
+                    $tl = $s.GetTimelineProperties()
+                    $title = if ($props -and $props.Title) { [string]$props.Title } else { '' }
+                    $artist = if ($props -and $props.Artist) { [string]$props.Artist } else { '' }
+                    $playing = ($status -eq 4)
+                    if ([string]::IsNullOrWhiteSpace($title) -and [string]::IsNullOrWhiteSpace($artist) -and -not $playing) {
+                        Emit-None
+                    } else {
+                        $pos = 0.0
+                        $end = 0.0
+                        if ($tl) {
+                            $pos = [double]$tl.Position.TotalSeconds
+                            $end = [double]($tl.EndTime - $tl.StartTime).TotalSeconds
+                        }
+                        $obj = @{
+                            title = $title
+                            artist = $artist
+                            playing = $playing
+                            pos = $pos
+                            end = $end
+                        }
+                        $key = "$title`n$artist"
+                        if ($key -ne $lastKey) {
+                            $thumbB64 = $null
+                            if ($props -and $props.Thumbnail) {
+                                try {
+                                    $st = Await ($props.Thumbnail.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType])
+                                    if ($st) {
+                                        $netStream = $asStream.Invoke($null, @($st))
+                                        $ms = New-Object System.IO.MemoryStream
+                                        $netStream.CopyTo($ms)
+                                        $bytes = $ms.ToArray()
+                                        $netStream.Dispose()
+                                        $ms.Dispose()
+                                        if ($bytes -and $bytes.Length -gt 0) {
+                                            $thumbB64 = [Convert]::ToBase64String($bytes)
+                                        }
+                                    }
+                                } catch {}
                             }
-                        } catch {}
-                    }
-                    $tries++
-                    if ($thumbB64 -or $tries -gt 3) {
-                        $obj['thumb'] = $thumbB64
-                        $lastKey = $key
-                        $tries = 0
+                            $tries++
+                            if ($thumbB64 -or $tries -gt 3) {
+                                $obj['thumb'] = $thumbB64
+                                $lastKey = $key
+                                $tries = 0
+                            }
+                        }
+                        $json = $obj | ConvertTo-Json -Compress
+                        [Console]::Out.WriteLine($json)
+                        [Console]::Out.Flush()
                     }
                 }
-                $json = $obj | ConvertTo-Json -Compress
-                [Console]::Out.WriteLine($json)
-                [Console]::Out.Flush()
             }
-        } catch {}
+        } catch {
+            Emit-None
+        }
     }
 
     $tick++
@@ -193,34 +226,39 @@ class Media(QObject):
     def _run_ps_bridge(self):
         encoded = base64.b64encode(_PS_SMTC_SCRIPT.encode("utf-16le")).decode("ascii")
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        try:
-            self._ps_proc = subprocess.Popen(
-                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                creationflags=flags,
-            )
-            for line in self._ps_proc.stdout:
-                if self._stopped:
-                    break
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    d = json.loads(line)
-                except Exception:
-                    continue
-                if "thumb" in d:
-                    b64 = d["thumb"]
-                    d["thumb"] = base64.b64decode(b64) if b64 else None
-                self.updated.emit(d)
-        except Exception:
-            pass
+        while not self._stopped:
+            try:
+                self._ps_proc = subprocess.Popen(
+                    ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    creationflags=flags,
+                )
+                for line in self._ps_proc.stdout:
+                    if self._stopped:
+                        break
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        d = json.loads(line)
+                    except Exception:
+                        continue
+                    if "thumb" in d:
+                        b64 = d["thumb"]
+                        d["thumb"] = base64.b64decode(b64) if b64 else None
+                    self.updated.emit(d)
+            except Exception:
+                pass
+            if not self._stopped:
+                self.updated.emit({"none": True})
+                import time
+                time.sleep(2)
 
     async def _thumb(self, props):
         try:
